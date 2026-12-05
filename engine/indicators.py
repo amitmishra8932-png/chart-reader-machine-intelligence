@@ -28,11 +28,20 @@ def add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
 
     typical = (high + low + close) / 3
     volume = df["volume"].fillna(0)
-    if isinstance(df["timestamp"].iloc[0], pd.Timestamp):
-        session = df["timestamp"].dt.date
-        cumulative_pv = (typical * volume).groupby(session).cumsum()
-        cumulative_volume = volume.groupby(session).cumsum().replace(0, np.nan)
-        df["vwap"] = cumulative_pv / cumulative_volume
+    # Always reset VWAP by trading session. Parse strings as timestamps too;
+    # never silently fall back to a cumulative multi-session calculation.
+    if "timestamp" not in df.columns:
+        raise ValueError("timestamp is required for session VWAP")
+    parsed = pd.to_datetime(df["timestamp"], errors="coerce")
+    if parsed.isna().any():
+        raise ValueError("timestamps must be valid for session VWAP")
+    if parsed.dt.tz is not None:
+        session = parsed.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d")
     else:
-        df["vwap"] = (typical * volume).cumsum() / volume.cumsum().replace(0, np.nan)
+        # Naive timestamps are accepted here for offline chart display only;
+        # live decision/replay paths independently require explicit timezone.
+        session = parsed.dt.strftime("%Y-%m-%d")
+    cumulative_pv = (typical * volume).groupby(session, sort=False).cumsum()
+    cumulative_volume = volume.groupby(session, sort=False).cumsum().replace(0, np.nan)
+    df["vwap"] = cumulative_pv / cumulative_volume
     return df
