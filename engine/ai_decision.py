@@ -16,6 +16,7 @@ import pandas as pd
 from engine.features import add_features
 from engine.indicators import add_indicators
 from engine.market_structure import add_market_structure
+from engine.vwap_amd_intelligence import add_candle_pattern_features, add_vwap_amd_features
 
 
 FEATURES = (
@@ -27,6 +28,13 @@ FEATURES = (
     "feature_volume_zscore_20", "feature_sma_20_distance_pct",
     "feature_ema_20_distance_pct", "feature_sma_50_distance_pct",
     "feature_ema_50_distance_pct",
+    "pattern_doji", "pattern_hammer", "pattern_shooting_star",
+    "pattern_bullish_engulfing", "pattern_bearish_engulfing", "pattern_inside_bar",
+    "pattern_body_to_range", "pattern_close_location", "pattern_vwap_distance_pct",
+    "vwap_cross_up", "vwap_cross_down", "vwap_retest_long", "vwap_retest_short",
+    "vwap_followthrough_long", "vwap_followthrough_short",
+    "amd_range_width_pct", "amd_sweep_low_reclaim", "amd_sweep_high_reject",
+    "amd_bullish_displacement", "amd_bearish_displacement",
 )
 
 
@@ -65,6 +73,8 @@ def _enrich(frame: pd.DataFrame) -> pd.DataFrame:
     result = add_indicators(frame)
     result = add_market_structure(result)
     result = add_features(result)
+    result = add_vwap_amd_features(result)
+    result = add_candle_pattern_features(result)
     return result
 
 
