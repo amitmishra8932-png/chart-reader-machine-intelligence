@@ -266,6 +266,19 @@ def _no_trade(symbol: str, reason: str, long_score: int = 0, short_score: int = 
     }
 
 
+def _add_gap_safe_training_targets(
+    data: pd.DataFrame, *, neutral_band_pct: float
+) -> pd.DataFrame:
+    """Attach contiguous 3-bar targets without crossing missing candles or sessions."""
+    from engine.ml_targets import add_directional_targets
+
+    labelled = add_directional_targets(
+        data, neutral_bands_pct={3: neutral_band_pct}
+    )
+    labelled["target"] = pd.to_numeric(labelled["target_3"], errors="coerce")
+    return labelled.dropna(subset=["target"]).copy()
+
+
 def train_direction_model(
     candles: pd.DataFrame,
     *,
@@ -310,17 +323,9 @@ def train_direction_model(
     data = pd.concat(enriched, ignore_index=True).sort_values(
         ["symbol", "timeframe", "timestamp"], kind="mergesort"
     ).reset_index(drop=True)
-    grouped = data.groupby(
-        [data["symbol"].astype(str), data["timeframe"].astype(str), data["timestamp"].dt.date],
-        sort=False,
+    data = _add_gap_safe_training_targets(
+        data, neutral_band_pct=neutral_band_pct
     )
-    data["future_close_3"] = grouped["close"].shift(-3)
-    forward = (data["future_close_3"] / data["close"] - 1.0) * 100.0
-    data["target"] = np.select(
-        [forward > neutral_band_pct, forward < -neutral_band_pct], [1, -1], default=0
-    ).astype(float)
-    data.loc[data["future_close_3"].isna(), "target"] = np.nan
-    data = data.dropna(subset=["target"]).copy()
     dates = sorted(data["timestamp"].dt.date.unique())
     if len(dates) < 5:
         return None, {"approved": False, "reason": "At least five distinct sessions are required.", "rows": len(data)}
