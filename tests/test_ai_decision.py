@@ -183,7 +183,7 @@ class DecisionEngineTests(unittest.TestCase):
         })
         labelled = _add_gap_safe_training_targets(frame, neutral_band_pct=0.10)
         # The first row's 3-bar endpoint skips the missing 09:25 candle.
-        self.assertTrue(pd.isna(labelled.loc[labelled.index == 0, "target"]).all())
+        self.assertNotIn(0, labelled.index)
         # Starting at 09:30, the 3-bar endpoint is exactly 09:45.
         self.assertIn(2, labelled.index)
         self.assertEqual(int(labelled.loc[2, "target"]), 1)
