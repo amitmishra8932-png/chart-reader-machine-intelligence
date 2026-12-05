@@ -36,6 +36,24 @@ institutional intent.
   naive timestamps by guess.
 - Research-only; read-only broker integration; no automated orders.
 
+## Trade-result and excursion separation
+- Forward MFE/MAE columns from `engine.ml_excursions` are outcome diagnostics,
+  not predictor features. Keep them out of `FEATURES`, preprocessing, model
+  fitting, and live inference.
+- A historical signal-result row may be joined to candle context only using
+  the exact symbol, timeframe, session and signal timestamp. Reject ambiguous
+  matches, duplicate keys, incomplete candles and mismatched timestamp
+  conventions; never use future candle values as signal-time features.
+- Keep BUY/LONG and SELL/SHORT outcome summaries separate. Report sample size,
+  win/loss/expiry counts, average and median R, MFE/MAE, and cost assumptions.
+- Do not retrain directly on a trade-result export. First verify its schema,
+  outcome definitions, entry/exit timestamps, fees and linkage to the source
+  candles. Trade outcomes may support a later, separate quality-filter study
+  only under chronological train/validation/test separation.
+- OHLCV extrema cannot establish intrabar stop/target ordering. Where both
+  barriers are touched in one candle, use the conservative stop-first rule
+  unless finer-grained data proves the sequence.
+
 ## Next empirical gate
 Run unit tests and compare baseline vs feature-augmented model using the same
 frozen chronological benchmark, then a fresh untouched walk-forward period.
