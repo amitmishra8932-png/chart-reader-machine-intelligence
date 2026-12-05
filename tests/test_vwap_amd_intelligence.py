@@ -33,6 +33,21 @@ class VWAPAMDIntelligenceTests(unittest.TestCase):
         self.assertFalse(bool(result.loc[40, "vwap_cross_up"]))
         self.assertFalse(bool(result.loc[40, "vwap_cross_down"]))
 
+    def test_vwap_followthrough_expires_after_three_bars(self):
+        ts = pd.date_range("2026-12-01 09:15", periods=7, freq="5min", tz="Asia/Kolkata")
+        frame = pd.DataFrame({
+            "timestamp": ts,
+            "open":   [100.0, 100.5, 100.2, 100.5, 100.5, 100.5, 102.0],
+            "high":   [100.0, 102.0, 102.5, 101.5, 101.5, 101.5, 103.5],
+            "low":    [100.0, 100.5, 99.8, 100.2, 100.2, 100.2, 101.5],
+            "close":  [100.0, 101.0, 100.5, 101.0, 101.0, 101.0, 103.0],
+            "volume": [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        })
+        result = add_vwap_amd_features(frame)
+        self.assertTrue(bool(result.loc[1, "vwap_cross_up"]))
+        self.assertTrue(bool(result.loc[2, "vwap_retest_long"]))
+        self.assertFalse(bool(result.loc[6, "vwap_followthrough_long"]))
+
     def test_rejects_naive_timestamps(self):
         frame = self.bars()
         frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
