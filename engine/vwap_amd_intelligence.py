@@ -88,6 +88,10 @@ def add_vwap_amd_features(frame: pd.DataFrame, *, accumulation_bars: int = 12,
                     elif (side == "LONG" and close.iloc[i] < vwap.iloc[i]) or (side == "SHORT" and close.iloc[i] > vwap.iloc[i]):
                         pending[side] = None
                 elif i > setup["retest_index"]:
+                    setup["followthrough_age"] = setup.get("followthrough_age", 0) + 1
+                    if setup["followthrough_age"] > 3:
+                        pending[side] = None
+                        continue
                     confirmed = close.iloc[i] > setup["retest_high"] if side == "LONG" else close.iloc[i] < setup["retest_low"]
                     if confirmed:
                         col = "vwap_followthrough_long" if side == "LONG" else "vwap_followthrough_short"
