@@ -99,10 +99,18 @@ def add_vwap_amd_features(frame: pd.DataFrame, *, accumulation_bars: int = 12,
 
     # Accumulation range uses only preceding bars; sweeps/reclaims are confirmed
     # on the current close, never backdated to the wick/pivot.
-    prior_high = high.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).max()
-    prior_low = low.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).min()
-    liquidity_high = high.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).max()
-    liquidity_low = low.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).min()
+    prior_high = high.groupby(local_dates, sort=False).transform(
+        lambda values: values.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).max()
+    )
+    prior_low = low.groupby(local_dates, sort=False).transform(
+        lambda values: values.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).min()
+    )
+    liquidity_high = high.groupby(local_dates, sort=False).transform(
+        lambda values: values.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).max()
+    )
+    liquidity_low = low.groupby(local_dates, sort=False).transform(
+        lambda values: values.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).min()
+    )
     df["amd_range_high"] = prior_high
     df["amd_range_low"] = prior_low
     df["amd_range_width_pct"] = (prior_high - prior_low) / close.replace(0, np.nan) * 100
