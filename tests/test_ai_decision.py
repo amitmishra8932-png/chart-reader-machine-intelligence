@@ -5,7 +5,8 @@ import numpy as np
 import pandas as pd
 
 from engine.ai_decision import (
-    analyse_trade_setup, rank_trade_setups, train_direction_model,
+    _add_gap_safe_training_targets, analyse_trade_setup,
+    rank_trade_setups, train_direction_model,
 )
 
 
@@ -163,6 +164,29 @@ class DecisionEngineTests(unittest.TestCase):
         model, report = train_direction_model(frame)
         self.assertIsNone(model)
         self.assertFalse(report["approved"])
+
+
+    def test_ml_targets_reject_missing_intermediate_candles(self):
+        timestamps = pd.to_datetime([
+            "2026-10-01 09:15:00+00:00",
+            "2026-10-01 09:20:00+00:00",
+            "2026-10-01 09:30:00+00:00",
+            "2026-10-01 09:35:00+00:00",
+            "2026-10-01 09:40:00+00:00",
+            "2026-10-01 09:45:00+00:00",
+        ])
+        frame = pd.DataFrame({
+            "timestamp": timestamps,
+            "symbol": "AAA",
+            "timeframe": "5m",
+            "close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+        })
+        labelled = _add_gap_safe_training_targets(frame, neutral_band_pct=0.10)
+        # The first row's 3-bar endpoint skips the missing 09:25 candle.
+        self.assertNotIn(0, labelled.index)
+        # Starting at 09:30, the 3-bar endpoint is exactly 09:45.
+        self.assertIn(2, labelled.index)
+        self.assertEqual(int(labelled.loc[2, "target"]), 1)
 
 
 if __name__ == "__main__":
