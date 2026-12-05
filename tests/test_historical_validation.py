@@ -193,15 +193,18 @@ class NSESignalPolicyTests(unittest.TestCase):
             "2026-11-09 15:50", "2026-11-09 09:17",
         ])
         result = apply_nse_signal_policy(frame, "5m")
-        self.assertEqual(result["regular_signal_eligible"].tolist(), [True, True, False, False])
+        self.assertEqual(result["regular_signal_eligible"].tolist(), [False, False, False, False])
         self.assertEqual(result["signal_exclusion_reason"].tolist(), [
-            "", "", "non_continuous_closing_session", "misaligned_or_session_anomaly"
+            "provider_timestamp_semantics_unverified",
+            "provider_timestamp_semantics_unverified",
+            "non_continuous_closing_session",
+            "misaligned_or_session_anomaly",
         ])
 
     def test_muhurat_session_is_research_only_and_preserved(self):
         from engine.historical_validation import apply_nse_signal_policy
         frame = candles(["2026-11-08 14:20", "2026-11-08 14:25", "2026-11-09 09:15"])
-        result = apply_nse_signal_policy(frame, "5m")
+        result = apply_nse_signal_policy(frame, "5m", timestamp_semantics_verified=True)
         self.assertEqual(result["session_classification"].tolist(), [
             "special_continuous", "special_continuous", "regular"
         ])
@@ -215,6 +218,28 @@ class NSESignalPolicyTests(unittest.TestCase):
             "2026-11-12 15:10", "2026-11-12 15:15",
             "2026-11-12 15:35", "2026-11-12 15:50",
         ])
-        result = apply_nse_signal_policy(frame, "5m", cas_eligible=True)
+        result = apply_nse_signal_policy(
+            frame, "5m", cas_eligible=True, timestamp_semantics_verified=True
+        )
         self.assertEqual(result["regular_signal_eligible"].tolist(), [True, False, False, False])
         self.assertEqual(result["research_only"].tolist(), [False, True, True, True])
+
+
+class ProviderTimestampGateTests(unittest.TestCase):
+    def test_unverified_provider_semantics_fail_closed(self):
+        from engine.historical_validation import apply_nse_signal_policy
+        frame = candles(["2026-11-09 09:15", "2026-11-09 09:20"])
+        result = apply_nse_signal_policy(frame, "5m")
+        self.assertEqual(result["regular_signal_eligible"].tolist(), [False, False])
+        self.assertEqual(
+            set(result["signal_exclusion_reason"]),
+            {"provider_timestamp_semantics_unverified"},
+        )
+
+    def test_verified_provider_semantics_allow_aligned_regular_rows(self):
+        from engine.historical_validation import apply_nse_signal_policy
+        frame = candles(["2026-11-09 09:15", "2026-11-09 09:20"])
+        result = apply_nse_signal_policy(
+            frame, "5m", timestamp_semantics_verified=True
+        )
+        self.assertEqual(result["regular_signal_eligible"].tolist(), [True, True])
