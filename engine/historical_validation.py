@@ -286,12 +286,14 @@ def apply_nse_signal_policy(
     holidays: set | None = None,
     special_sessions: dict | None = None,
     cas_eligible: bool = False,
+    timestamp_semantics_verified: bool = False,
 ) -> pd.DataFrame:
     """Annotate, but never delete, rows eligible for regular NSE intraday signals.
 
-    The existing session audit is the source of truth. Only its aligned regular
-    session indices are signal-eligible; all other source rows remain present
-    and are marked research-only with a reason.
+    The existing session audit classifies wall-clock candidates under a
+    candle-start assumption. No row is signal-eligible unless the caller
+    explicitly confirms that the provider's timezone and candle-label
+    semantics have been independently verified. The default is fail-closed.
     """
     if frame is None or frame.empty:
         raise ValueError("Historical dataset is empty.")
@@ -308,11 +310,19 @@ def apply_nse_signal_policy(
     anomaly_indices = set(audit.get("session_anomaly_indices", []))
 
     labels = [classifications.get(index, "invalid_timestamp") for index in result.index]
-    eligible = [index in eligible_indices for index in result.index]
+    session_candidates = [index in eligible_indices for index in result.index]
+    eligible = [
+        candidate and timestamp_semantics_verified
+        for candidate in session_candidates
+    ]
     reasons = []
-    for index, label, is_eligible in zip(result.index, labels, eligible):
+    for index, label, is_eligible, is_session_candidate in zip(
+        result.index, labels, eligible, session_candidates
+    ):
         if is_eligible:
             reasons.append("")
+        elif is_session_candidate and not timestamp_semantics_verified:
+            reasons.append("provider_timestamp_semantics_unverified")
         elif label == "regular" or index in anomaly_indices:
             reasons.append("misaligned_or_session_anomaly")
         elif label == "special_continuous":
