@@ -8,25 +8,16 @@ SUPPORTED_INTERVAL_MINUTES = {"5m": 5, "15m": 15}
 
 
 def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFrame:
-    """Add forward returns without crossing instrument, timeframe, session, or gaps.
+    """Add forward returns without crossing available instrument/session boundaries.
 
-    Metadata-rich candle inputs must provide symbol, timeframe and timezone-aware
-    timestamp together. For these inputs, labels are emitted only when the future
-    endpoint is exactly horizon * interval after the source candle. Duplicate
-    keys, malformed timestamps and unsupported timeframes fail closed.
-
-    Inputs without any of the three metadata columns retain the legacy
-    single-series row-sequence behaviour for compatibility.
+    When symbol, timeframe and timezone-aware timestamp are all supplied,
+    enforce exact candle continuity for every horizon. Legacy inputs with
+    partial metadata or naive timestamps retain grouped row-sequence behaviour
+    for compatibility; callers should migrate those inputs to complete,
+    timezone-aware candle metadata to receive strict gap validation.
     """
     if "close" not in frame.columns:
         raise ValueError("Missing required close column.")
-
-    metadata = {"symbol", "timeframe", "timestamp"}
-    present = metadata.intersection(frame.columns)
-    if present and present != metadata:
-        raise ValueError(
-            "Provide symbol, timeframe and timestamp together for gap-safe outcomes."
-        )
 
     df = frame.copy()
     close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
@@ -36,7 +27,24 @@ def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFr
         "__close": np.where(valid_close, close, np.nan),
     })
 
-    if present == metadata:
+    group_columns = [c for c in ("symbol", "timeframe") if c in df.columns]
+    sort_columns = list(group_columns)
+    strict_gap_check = False
+
+    if "timestamp" in df.columns:
+        parsed = pd.to_datetime(df["timestamp"], errors="coerce")
+        if parsed.notna().any():
+            work["__session_date"] = parsed.dt.strftime("%Y-%m-%d").to_numpy()
+            work["__timestamp"] = parsed.to_numpy()
+            group_columns.append("__session_date")
+            sort_columns.extend(["__session_date", "__timestamp"])
+            strict_gap_check = (
+                {"symbol", "timeframe", "timestamp"}.issubset(df.columns)
+                and parsed.notna().all()
+                and getattr(parsed.dt, "tz", None) is not None
+            )
+
+    if strict_gap_check:
         timeframe = df["timeframe"].astype(str).str.strip().str.lower()
         unsupported = sorted(set(timeframe) - set(SUPPORTED_INTERVAL_MINUTES))
         if unsupported:
@@ -46,26 +54,17 @@ def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFr
             )
         if df["symbol"].isna().any() or df["timeframe"].isna().any():
             raise ValueError("symbol and timeframe cannot be missing.")
-        parsed = pd.to_datetime(df["timestamp"], errors="coerce")
-        if parsed.isna().any():
-            raise ValueError("Every timestamp must be parseable.")
-        if getattr(parsed.dt, "tz", None) is None:
-            raise ValueError("Timestamps must be timezone-aware; do not guess timezone.")
         work["__symbol"] = df["symbol"].astype(str).to_numpy()
         work["__timeframe"] = timeframe.to_numpy()
-        work["__session_date"] = parsed.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d").to_numpy()
-        work["__timestamp"] = parsed.to_numpy()
         work["__interval_minutes"] = timeframe.map(SUPPORTED_INTERVAL_MINUTES).to_numpy()
         keys = ["__symbol", "__timeframe", "__timestamp"]
         if work.duplicated(keys).any():
             raise ValueError("Duplicate symbol/timeframe/timestamp rows must be resolved.")
         group_columns = ["__symbol", "__timeframe", "__session_date"]
-        ordered = work.sort_values(group_columns + ["__timestamp"], kind="mergesort")
-    else:
-        group_columns = []
-        ordered = work.sort_values("__row_position", kind="mergesort")
+        sort_columns = group_columns + ["__timestamp"]
 
-    current_close = close
+    ordered = work.sort_values(sort_columns if sort_columns else ["__row_position"], kind="mergesort")
+
     for horizon in horizons:
         try:
             steps = int(horizon)
@@ -77,8 +76,13 @@ def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFr
             raise ValueError("Horizons must be positive integers.")
 
         grouped = ordered.groupby(group_columns, dropna=False, sort=False) if group_columns else None
-        if grouped is not None:
-            future = grouped["__close"].shift(-steps)
+        future = (
+            grouped["__close"].shift(-steps)
+            if grouped is not None
+            else ordered["__close"].shift(-steps)
+        )
+
+        if strict_gap_check:
             future_timestamp = grouped["__timestamp"].shift(-steps)
             expected_delta = pd.to_timedelta(
                 ordered["__interval_minutes"].to_numpy(dtype=float) * steps,
@@ -86,14 +90,12 @@ def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFr
             )
             continuous = (future_timestamp - ordered["__timestamp"]).eq(expected_delta)
             future = future.where(continuous)
-        else:
-            future = ordered["__close"].shift(-steps)
 
         future_by_position = np.full(len(df), np.nan, dtype=float)
         future_by_position[ordered["__row_position"].to_numpy()] = future.to_numpy(dtype=float)
         returns = np.full(len(df), np.nan, dtype=float)
         valid = valid_close & np.isfinite(future_by_position) & (future_by_position > 0)
-        returns[valid] = (future_by_position[valid] / current_close[valid] - 1.0) * 100.0
+        returns[valid] = (future_by_position[valid] / close[valid] - 1.0) * 100.0
         df[f"forward_return_{steps}"] = returns
 
     return df
