@@ -24,6 +24,15 @@ class VWAPAMDIntelligenceTests(unittest.TestCase):
         result = add_vwap_amd_features(both)
         self.assertAlmostEqual(result.loc[40, "vwap"], result.loc[40, "close"], places=6)
 
+    def test_new_session_open_does_not_create_false_vwap_cross(self):
+        first = self.bars()
+        second = self.bars()
+        second["timestamp"] += pd.Timedelta(days=1)
+        second[["open", "high", "low", "close"]] += 100
+        result = add_vwap_amd_features(pd.concat([first, second], ignore_index=True))
+        self.assertFalse(bool(result.loc[40, "vwap_cross_up"]))
+        self.assertFalse(bool(result.loc[40, "vwap_cross_down"]))
+
     def test_rejects_naive_timestamps(self):
         frame = self.bars()
         frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
