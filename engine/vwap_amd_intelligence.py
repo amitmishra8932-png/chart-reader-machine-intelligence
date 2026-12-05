@@ -49,9 +49,12 @@ def add_vwap_amd_features(frame: pd.DataFrame, *, accumulation_bars: int = 12,
     high = df["high"].astype(float)
     low = df["low"].astype(float)
     vwap = df["vwap"]
-    prior_close = close.shift(1)
-    cross_up = (close > vwap) & (prior_close <= vwap.shift(1))
-    cross_down = (close < vwap) & (prior_close >= vwap.shift(1))
+    # Prior close must be from the same session; yesterday's close cannot
+    # manufacture a fresh-session VWAP crossover.
+    prior_close = close.groupby(local_dates, sort=False).shift(1)
+    prior_vwap = vwap.groupby(local_dates, sort=False).shift(1)
+    cross_up = (close > vwap) & (prior_close <= prior_vwap)
+    cross_down = (close < vwap) & (prior_close >= prior_vwap)
     df["vwap_cross_up"] = cross_up.fillna(False)
     df["vwap_cross_down"] = cross_down.fillna(False)
     df["vwap_retest_long"] = False
