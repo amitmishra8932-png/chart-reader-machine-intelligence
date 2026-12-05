@@ -10,8 +10,8 @@ institutional intent.
 ## Signal semantics
 - VWAP cross requires a completed close across session VWAP.
 - Retest must occur within the next three completed bars and close back on the
-  breakout side. A later completed bar must close beyond the retest bar extreme
-  to mark follow-through.
+  breakout side. Follow-through must close beyond the retest bar extreme within
+  the next three completed bars; stale setups expire.
 - Pending states reset at the local trading-session boundary.
 - AMD proxy uses only the preceding range; sweep/reclaim is timestamped on the
   confirming close. This is a measurable price-action proxy, not proof of
