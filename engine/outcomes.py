@@ -28,6 +28,10 @@ def label_forward_returns(frame: pd.DataFrame, horizons=(3, 6, 12)) -> pd.DataFr
     })
 
     group_columns = [c for c in ("symbol", "timeframe") if c in df.columns]
+    # Keep legacy grouping columns in the working frame as well as the source.
+    # They are needed by sort_values/groupby when strict metadata is unavailable.
+    for column in group_columns:
+        work[column] = df[column].to_numpy()
     sort_columns = list(group_columns)
     strict_gap_check = False
 
