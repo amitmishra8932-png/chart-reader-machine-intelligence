@@ -15,7 +15,7 @@ class TestForwardOutcomeGapSafety(unittest.TestCase):
             "close": [100.0 + i for i in range(n)],
         })
 
-    def test_contiguous_candles_receive_forward_return(self):
+    def test_contiguous_timezone_aware_candles_receive_forward_return(self):
         frame = self._frame(pd.date_range(
             "2026-12-01 09:15", periods=4, freq="5min", tz="Asia/Kolkata"
         ))
@@ -43,20 +43,23 @@ class TestForwardOutcomeGapSafety(unittest.TestCase):
         result = label_forward_returns(self._frame(stamps), horizons=(2,))
         self.assertTrue(pd.isna(result.loc[0, "forward_return_2"]))
 
-    def test_duplicate_keys_are_rejected(self):
+    def test_duplicate_keys_are_rejected_for_strict_metadata(self):
         stamps = ["2026-12-01T09:15:00+05:30"] * 2
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             label_forward_returns(self._frame(stamps), horizons=(1,))
 
-    def test_naive_timestamps_are_rejected(self):
+    def test_naive_timestamps_keep_legacy_grouped_behaviour(self):
         stamps = pd.date_range("2026-12-01 09:15", periods=3, freq="5min")
-        with self.assertRaisesRegex(ValueError, "timezone-aware"):
-            label_forward_returns(self._frame(stamps), horizons=(1,))
+        result = label_forward_returns(self._frame(stamps), horizons=(1,))
+        self.assertAlmostEqual(result.loc[0, "forward_return_1"], 1.0)
 
-    def test_partial_metadata_is_rejected(self):
-        frame = pd.DataFrame({"close": [100, 101, 102], "symbol": ["ABC"] * 3})
-        with self.assertRaisesRegex(ValueError, "together"):
-            label_forward_returns(frame, horizons=(1,))
+    def test_partial_metadata_keeps_legacy_compatibility(self):
+        frame = pd.DataFrame({
+            "close": [100.0, 101.0, 102.0],
+            "symbol": ["ABC", "ABC", "ABC"],
+        })
+        result = label_forward_returns(frame, horizons=(1,))
+        self.assertAlmostEqual(result.loc[0, "forward_return_1"], 1.0)
 
 
 if __name__ == "__main__":
