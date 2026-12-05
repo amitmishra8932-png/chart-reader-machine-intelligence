@@ -70,11 +70,11 @@ def add_vwap_amd_features(frame: pd.DataFrame, *, accumulation_bars: int = 12,
         for side in ("LONG", "SHORT"):
             setup = pending[side]
             if setup is not None:
-                setup["age"] += 1
-                if setup["age"] > 3:
-                    pending[side] = None
-                    continue
                 if setup.get("retest_index") is None:
+                    setup["age"] += 1
+                    if setup["age"] > 3:
+                        pending[side] = None
+                        continue
                     touched = low.iloc[i] <= vwap.iloc[i] if side == "LONG" else high.iloc[i] >= vwap.iloc[i]
                     reclaimed = close.iloc[i] > vwap.iloc[i] if side == "LONG" else close.iloc[i] < vwap.iloc[i]
                     if touched and reclaimed:
@@ -101,11 +101,15 @@ def add_vwap_amd_features(frame: pd.DataFrame, *, accumulation_bars: int = 12,
     # on the current close, never backdated to the wick/pivot.
     prior_high = high.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).max()
     prior_low = low.shift(1).rolling(accumulation_bars, min_periods=accumulation_bars).min()
+    liquidity_high = high.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).max()
+    liquidity_low = low.shift(1).rolling(sweep_lookback, min_periods=sweep_lookback).min()
     df["amd_range_high"] = prior_high
     df["amd_range_low"] = prior_low
     df["amd_range_width_pct"] = (prior_high - prior_low) / close.replace(0, np.nan) * 100
-    df["amd_sweep_low_reclaim"] = ((low < prior_low) & (close > prior_low)).fillna(False)
-    df["amd_sweep_high_reject"] = ((high > prior_high) & (close < prior_high)).fillna(False)
+    df["amd_liquidity_high"] = liquidity_high
+    df["amd_liquidity_low"] = liquidity_low
+    df["amd_sweep_low_reclaim"] = ((low < liquidity_low) & (close > liquidity_low)).fillna(False)
+    df["amd_sweep_high_reject"] = ((high > liquidity_high) & (close < liquidity_high)).fillna(False)
     df["amd_bullish_displacement"] = (
         df["amd_sweep_low_reclaim"] & (close > df["open"].astype(float))
         & ((close - df["open"].astype(float)) > (high - low) * 0.5)
