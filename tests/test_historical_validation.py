@@ -243,3 +243,81 @@ class ProviderTimestampGateTests(unittest.TestCase):
             frame, "5m", timestamp_semantics_verified=True
         )
         self.assertEqual(result["regular_signal_eligible"].tolist(), [True, True])
+
+
+class HistoricalLiveMergeTests(unittest.TestCase):
+    def _history(self):
+        times = pd.date_range("2026-12-11 09:15", periods=22, freq="5min")
+        return pd.DataFrame({
+            "timestamp": times,
+            "symbol": "ADANIPORTS",
+            "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
+            "volume": 1000,
+        })
+
+    def test_merge_fails_closed_without_independent_timestamp_verification(self):
+        from engine.historical_validation import merge_validated_historical_live_candles
+        with self.assertRaisesRegex(ValueError, "not verified"):
+            merge_validated_historical_live_candles(
+                self._history(), pd.DataFrame(), "5m",
+                as_of="2026-12-11T12:00:00+05:30",
+            )
+
+    def test_merge_requires_explicit_timezone_and_timestamp_label(self):
+        from engine.historical_validation import merge_validated_historical_live_candles
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            merge_validated_historical_live_candles(
+                self._history(), pd.DataFrame(), "5m",
+                timestamp_semantics_verified=True, provider_timezone="UTC",
+                timestamp_label="start", as_of="2026-12-11T12:00:00+05:30",
+            )
+
+    def test_verified_merge_sorts_deduplicates_and_prefers_live(self):
+        from engine.historical_validation import merge_validated_historical_live_candles
+        history = self._history()
+        live = pd.DataFrame([{
+            "timestamp": pd.Timestamp("2026-12-11 11:00", tz="Asia/Kolkata"),
+            "symbol": "ADANIPORTS", "open": 101.0, "high": 104.0,
+            "low": 100.0, "close": 103.0, "volume": 1200,
+            "is_complete": True,
+        }, {
+            "timestamp": pd.Timestamp("2026-12-11 11:05", tz="Asia/Kolkata"),
+            "symbol": "ADANIPORTS", "open": 103.0, "high": 104.0,
+            "low": 102.0, "close": 103.5, "volume": 500,
+            "is_complete": False,
+        }])
+        merged = merge_validated_historical_live_candles(
+            history, live, "5m", timestamp_semantics_verified=True,
+            provider_timezone="Asia/Kolkata", timestamp_label="start",
+            as_of="2026-12-11T12:00:00+05:30",
+        )
+        self.assertEqual(len(merged), 22)
+        self.assertEqual(merged["timestamp"].is_monotonic_increasing, True)
+        self.assertEqual(merged["timestamp"].duplicated().sum(), 0)
+        latest = merged.iloc[-1]
+        self.assertEqual(latest["source"], "live")
+        self.assertEqual(latest["close"], 103.0)
+        self.assertNotIn(pd.Timestamp("2026-12-11 11:05", tz="Asia/Kolkata"), set(merged["timestamp"]))
+
+    def test_end_labeled_history_is_normalized_to_start_time(self):
+        from engine.historical_validation import merge_validated_historical_live_candles
+        history = self._history().copy()
+        history["timestamp"] = history["timestamp"] + pd.Timedelta(minutes=5)
+        merged = merge_validated_historical_live_candles(
+            history, pd.DataFrame(), "5m", timestamp_semantics_verified=True,
+            provider_timezone="Asia/Kolkata", timestamp_label="end",
+            as_of="2026-12-11T12:00:00+05:30",
+        )
+        self.assertEqual(merged.iloc[0]["timestamp"], pd.Timestamp("2026-12-11 09:15", tz="Asia/Kolkata"))
+
+    def test_out_of_session_history_is_excluded(self):
+        from engine.historical_validation import merge_validated_historical_live_candles
+        history = self._history().iloc[:2].copy()
+        history.loc[history.index[-1], "timestamp"] = pd.Timestamp("2026-12-11 15:35")
+        merged = merge_validated_historical_live_candles(
+            history, pd.DataFrame(), "5m", timestamp_semantics_verified=True,
+            provider_timezone="Asia/Kolkata", timestamp_label="start",
+            as_of="2026-12-11T16:00:00+05:30",
+        )
+        self.assertEqual(len(merged), 1)
+
