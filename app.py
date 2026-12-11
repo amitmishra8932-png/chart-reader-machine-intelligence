@@ -699,9 +699,9 @@ with live_tab:
     else:
         selected_live_symbols = st.multiselect(
             "NIFTY 50 live watchlist", options=NIFTY50_SYMBOLS,
-            default=["RELIANCE", "HDFCBANK", "INFY"],
+            default=NIFTY50_SYMBOLS,
             max_selections=50,
-            help="Choose up to 50 NSE cash equities. Start the feed manually; no subscriptions are made automatically."
+            help="All NIFTY 50 constituents are selected by default. Remove symbols if you want a smaller live subscription."
         )
         runtime = st.session_state.get("fivepaisa_live_runtime")
         running = bool(runtime and runtime.get("feed"))
