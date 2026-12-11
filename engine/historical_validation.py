@@ -341,3 +341,102 @@ def apply_nse_signal_policy(
     result["research_only"] = [not value for value in eligible]
     result["signal_exclusion_reason"] = reasons
     return result
+
+
+def merge_validated_historical_live_candles(
+    historical: pd.DataFrame,
+    live: pd.DataFrame,
+    interval: str,
+    *,
+    timestamp_semantics_verified: bool = False,
+    provider_timezone: str | None = None,
+    timestamp_label: str | None = None,
+    as_of=None,
+    max_bars_per_symbol: int = 300,
+) -> pd.DataFrame:
+    """Merge verified completed history with completed live candles; fail closed."""
+    interval_minutes = {"5m": 5, "15m": 15}
+    if interval not in interval_minutes:
+        raise ValueError("Merge supports 5m and 15m intervals only.")
+    if timestamp_semantics_verified is not True:
+        raise ValueError("Provider timestamp semantics are not verified; historical candles remain quarantined.")
+    if provider_timezone != "Asia/Kolkata":
+        raise ValueError("Provider timezone must be independently verified as Asia/Kolkata.")
+    if timestamp_label not in {"start", "end"}:
+        raise ValueError("Verified timestamp_label must be 'start' or 'end'.")
+    if isinstance(max_bars_per_symbol, bool) or int(max_bars_per_symbol) < 21:
+        raise ValueError("max_bars_per_symbol must be at least 21.")
+    required = {"timestamp", "symbol", "open", "high", "low", "close", "volume"}
+    for label, frame in (("historical", historical), ("live", live)):
+        if frame is None or frame.empty:
+            continue
+        missing = sorted(required.difference(frame.columns))
+        if missing:
+            raise ValueError(f"{label} candles missing required columns: " + ", ".join(missing))
+    as_of_ts = pd.Timestamp.now(tz="Asia/Kolkata") if as_of is None else pd.Timestamp(as_of)
+    if as_of_ts.tzinfo is None:
+        raise ValueError("as_of must be timezone-aware.")
+    as_of_ts = as_of_ts.tz_convert("Asia/Kolkata")
+    delta = pd.Timedelta(minutes=interval_minutes[interval])
+
+    def normalize(frame: pd.DataFrame, source: str) -> pd.DataFrame:
+        if frame is None or frame.empty:
+            return pd.DataFrame(columns=list(required) + ["source", "is_complete"])
+        out = frame.copy()
+        parsed = pd.to_datetime(out["timestamp"], errors="coerce")
+        if parsed.isna().any():
+            raise ValueError(f"{source} candles contain invalid timestamps.")
+        if parsed.dt.tz is None:
+            parsed = parsed.dt.tz_localize(provider_timezone, ambiguous="raise", nonexistent="raise")
+        else:
+            parsed = parsed.dt.tz_convert(provider_timezone)
+        if source == "historical" and timestamp_label == "end":
+            parsed = parsed - delta
+        out["timestamp"] = parsed
+        out["symbol"] = out["symbol"].astype(str).str.upper().str.strip()
+        if out["symbol"].eq("").any():
+            raise ValueError(f"{source} candles contain blank symbols.")
+        for column in ("open", "high", "low", "close", "volume"):
+            out[column] = pd.to_numeric(out[column], errors="coerce")
+        prices = out[["open", "high", "low", "close"]]
+        invalid = (
+            out[["open", "high", "low", "close", "volume"]].isna().any(axis=1)
+            | (prices <= 0).any(axis=1)
+            | (out["volume"] < 0)
+            | (out["high"] < prices.max(axis=1))
+            | (out["low"] > prices.min(axis=1))
+        )
+        if invalid.any():
+            raise ValueError(f"{source} candles contain invalid OHLCV rows.")
+        out["source"] = source
+        if source == "historical":
+            out["is_complete"] = True
+        else:
+            if "is_complete" not in out.columns:
+                raise ValueError("Live candles must include an is_complete flag.")
+            out = out.loc[out["is_complete"].fillna(False).astype(bool)].copy()
+        return out.loc[out["timestamp"] + delta <= as_of_ts].copy()
+
+    historical_rows = normalize(historical, "historical")
+    live_rows = normalize(live, "live")
+    if not historical_rows.empty:
+        eligible_parts = []
+        for _, group in historical_rows.groupby("symbol", sort=False):
+            screened = apply_nse_signal_policy(
+                group, interval=interval, timestamp_semantics_verified=True
+            )
+            eligible_parts.append(screened.loc[screened["regular_signal_eligible"]].copy())
+        historical_rows = (
+            pd.concat(eligible_parts, ignore_index=True)
+            if eligible_parts else historical_rows.iloc[0:0].copy()
+        )
+    combined = pd.concat([historical_rows, live_rows], ignore_index=True, sort=False)
+    if combined.empty:
+        return combined
+    combined["source_priority"] = combined["source"].map({"historical": 0, "live": 1})
+    combined = combined.sort_values(
+        ["symbol", "timestamp", "source_priority"], kind="stable"
+    ).drop_duplicates(["symbol", "timestamp"], keep="last")
+    combined = combined.sort_values(["symbol", "timestamp"], kind="stable")
+    combined = combined.groupby("symbol", group_keys=False, sort=False).tail(int(max_bars_per_symbol))
+    return combined.drop(columns=["source_priority"]).reset_index(drop=True)
