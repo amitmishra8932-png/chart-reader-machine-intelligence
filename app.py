@@ -22,7 +22,7 @@ from engine.paper_trading import (
     close_paper_trade, load_trade_ledger, open_paper_trade, paper_trading_summary,
     suggest_quantity, trades_frame,
 )
-from engine.historical_validation import audit_historical_ohlcv, audit_nse_session_integrity, apply_nse_signal_policy
+from engine.historical_validation import audit_historical_ohlcv, audit_nse_session_integrity, apply_nse_signal_policy, merge_validated_historical_live_candles
 from engine.patterns import detect_patterns
 from data.nifty50 import NIFTY50_SYMBOLS
 from providers.fivepaisa import (
@@ -30,6 +30,42 @@ from providers.fivepaisa import (
     resolve_scrip_codes_via_market_feed, fetch_historical_candles,
 )
 from providers.fivepaisa_live import FivePaisaLiveFeed, LiveCandleBuilder
+
+
+def _fivepaisa_historical_timestamp_config(secrets):
+    """Read an explicit operator-verified historical timestamp contract."""
+    def setting(name, default=""):
+        try:
+            return str(secrets.get(name, default) or default).strip()
+        except Exception:
+            return default
+    verified = setting("FIVEPAISA_HISTORICAL_TIMESTAMP_SEMANTICS_VERIFIED").lower() in {"1", "true", "yes"}
+    timezone = setting("FIVEPAISA_HISTORICAL_TIMEZONE")
+    label = setting("FIVEPAISA_HISTORICAL_TIMESTAMP_LABEL").lower()
+    return verified and timezone == "Asia/Kolkata" and label in {"start", "end"}, timezone, label
+
+
+def _merge_one_live_symbol(warmup, live_bars, symbol, timeframe, timestamp_config):
+    verified, timezone, label = timestamp_config
+    if not verified:
+        return pd.DataFrame()
+    history = warmup[
+        (warmup["symbol"].astype(str).str.upper() == symbol)
+        & (warmup["timeframe"].astype(str) == timeframe)
+    ].copy() if warmup is not None and not warmup.empty else pd.DataFrame()
+    live = pd.DataFrame([
+        row for row in live_bars
+        if str(row.get("symbol", "")).upper() == symbol
+    ])
+    return merge_validated_historical_live_candles(
+        history, live, timeframe,
+        timestamp_semantics_verified=True,
+        provider_timezone=timezone,
+        timestamp_label=label,
+        as_of=pd.Timestamp.now(tz="Asia/Kolkata"),
+        max_bars_per_symbol=300,
+    )
+
 
 st.set_page_config(
     page_title="Chart Reader | Machine Intelligence",
@@ -804,7 +840,19 @@ with live_tab:
                     "symbols": list(scrip_codes), "status": "Connecting",
                 }
                 st.session_state["fivepaisa_live_ticks"] = []
+                st.session_state["fivepaisa_live_stream_bars"] = {"5m": [], "15m": []}
                 st.session_state["fivepaisa_live_bars"] = {"5m": [], "15m": []}
+                timestamp_config = _fivepaisa_historical_timestamp_config(st.secrets)
+                st.session_state["fivepaisa_timestamp_configured"] = bool(timestamp_config[0])
+                st.session_state["fivepaisa_warmup_merge_warnings"] = []
+                if timestamp_config[0] and not warmup.empty:
+                    for ticker in scrip_codes:
+                        for interval in ("5m", "15m"):
+                            try:
+                                seeded = _merge_one_live_symbol(warmup, [], ticker, interval, timestamp_config)
+                                st.session_state["fivepaisa_live_bars"][interval].extend(seeded.to_dict("records"))
+                            except Exception as merge_exc:
+                                st.session_state["fivepaisa_warmup_merge_warnings"].append(f"{ticker} {interval}: {merge_exc}")
                 st.session_state["fivepaisa_live_error"] = ""
                 st.session_state["ai_live_last_scanned_5m"] = {}
                 st.session_state["ai_last_scan_results"] = []
@@ -847,16 +895,40 @@ with live_tab:
                         st.session_state["fivepaisa_live_ticks"] = st.session_state["fivepaisa_live_ticks"][-300:]
                     elif event["kind"] == "candle":
                         timeframe = event["timeframe"]
-                        bars = st.session_state["fivepaisa_live_bars"][timeframe]
                         bar = event["data"]
-                        bars.append(bar)
+                        ticker = str(bar.get("symbol", "")).upper()
+                        stream_bars = st.session_state.setdefault(
+                            "fivepaisa_live_stream_bars", {"5m": [], "15m": []}
+                        )[timeframe]
+                        stream_bars.append(bar)
+                        stream_indices = [
+                            index for index, item in enumerate(stream_bars)
+                            if str(item.get("symbol", "")).upper() == ticker
+                        ]
+                        if len(stream_indices) > 300:
+                            del stream_bars[stream_indices[0]]
+                        bars = st.session_state["fivepaisa_live_bars"][timeframe]
+                        timestamp_config = _fivepaisa_historical_timestamp_config(st.secrets)
+                        if timestamp_config[0]:
+                            try:
+                                warmup = st.session_state.get("fivepaisa_historical_warmup", pd.DataFrame())
+                                merged = _merge_one_live_symbol(warmup, stream_bars, ticker, timeframe, timestamp_config)
+                                bars[:] = [item for item in bars if str(item.get("symbol", "")).upper() != ticker]
+                                bars.extend(merged.to_dict("records"))
+                            except Exception as merge_exc:
+                                st.session_state.setdefault("fivepaisa_warmup_merge_warnings", []).append(f"{ticker} {timeframe}: {merge_exc}")
+                                bars[:] = [item for item in bars if str(item.get("symbol", "")).upper() != ticker]
+                                bars.extend([
+                                    item for item in stream_bars
+                                    if str(item.get("symbol", "")).upper() == ticker and item.get("is_complete") is True
+                                ])
+                        else:
+                            bars.append(bar)
                         if timeframe == "5m":
-                            newly_completed_5m.add(str(bar.get("symbol", "")).upper())
-                        # Keep a rolling history per symbol, not one shared
-                        # 300-event buffer for the entire watchlist.
+                            newly_completed_5m.add(ticker)
                         symbol_indices = [
                             index for index, item in enumerate(bars)
-                            if item.get("symbol") == bar.get("symbol")
+                            if str(item.get("symbol", "")).upper() == ticker
                         ]
                         if len(symbol_indices) > 300:
                             del bars[symbol_indices[0]]
@@ -934,11 +1006,19 @@ with live_tab:
                         )
                         readiness.append(item)
                     st.dataframe(pd.DataFrame(readiness), use_container_width=True, hide_index=True)
-                    st.warning(
-                        "Historical candles are fetched and preserved, but remain quarantined from trade decisions "
-                        "until 5paisa timezone and candle-start/end semantics are independently verified. "
-                        "The live-only stream continues collecting completed candles."
-                    )
+                    if st.session_state.get("fivepaisa_timestamp_configured", False):
+                        st.success("Timestamp contract is explicitly configured. Historical candles are screened and merged with completed live bars.")
+                    else:
+                        st.warning(
+                            "Historical candles are fetched and preserved, but remain quarantined. 5paisa documents the timestamp string format, "
+                            "not provider timezone or candle start/end semantics. Configure the three verification settings in Streamlit secrets "
+                            "only after independent confirmation. Live-only scanning continues."
+                        )
+                    merge_warnings = st.session_state.get("fivepaisa_warmup_merge_warnings", [])
+                    if merge_warnings:
+                        with st.expander(f"Historical/live merge warnings ({len(merge_warnings)})"):
+                            for warning in merge_warnings[-50:]:
+                                st.write("• " + warning)
                     st.download_button(
                         "Download historical warm-up audit CSV",
                         warmup.to_csv(index=False).encode("utf-8"),
