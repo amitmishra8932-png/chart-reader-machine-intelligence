@@ -88,7 +88,7 @@ class DecisionEngineTests(unittest.TestCase):
 
         self.assertEqual(result["decision"], "LONG")
         self.assertEqual(result["score"], 10)
-        self.assertEqual(result["max_score_without_ml"], 10)
+        self.assertEqual(result["max_score_without_ml"], 12)
         self.assertGreaterEqual(result["reward_risk"], 1.8)
 
 
@@ -195,6 +195,9 @@ class DecisionEngineTests(unittest.TestCase):
         fifteen = make_bars(30, "15min")
         five["volume"] = 2000
         five.loc[five.index[-1], "volume"] = 0
+        fifteen["timestamp"] = pd.date_range(
+            end=five["timestamp"].iloc[-1].floor("15min"), periods=30, freq="15min"
+        )
         result = analyse_trade_setup(five, fifteen, symbol="THIN")
         self.assertEqual(result["decision"], "NO TRADE")
         self.assertIn("Liquidity proxy failed", result["reason"])
