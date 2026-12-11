@@ -1,4 +1,5 @@
 from datetime import datetime, date, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import queue
 from pathlib import Path
@@ -748,6 +749,47 @@ with live_tab:
                                 "data": completed_bar,
                             })
 
+                # Warm up each selected NIFTY 50 symbol from the most recent
+                # available provider history before collecting new live candles.
+                # A 7-calendar-day window covers weekends and most exchange holidays.
+                warmup_start = date.today() - timedelta(days=7)
+                warmup_end = date.today()
+                warmup_jobs = [
+                    (stock, timeframe, scrip_codes[stock])
+                    for stock in scrip_codes
+                    for timeframe in ("5m", "15m")
+                ]
+                warmup_rows, warmup_failures = [], []
+                warmup_progress = st.progress(0, text="Fetching recent 5paisa history for NIFTY 50 warm-up...")
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = {
+                        pool.submit(
+                            fetch_historical_candles,
+                            st.session_state["fivepaisa_access_token"],
+                            code, timeframe, warmup_start, warmup_end,
+                            client_code=st.session_state["fivepaisa_client_code"],
+                        ): (stock, timeframe)
+                        for stock, timeframe, code in warmup_jobs
+                    }
+                    for completed, future in enumerate(as_completed(futures), start=1):
+                        stock, timeframe = futures[future]
+                        try:
+                            frame = future.result()
+                            if not frame.empty:
+                                frame["symbol"] = stock
+                                frame["timeframe"] = timeframe
+                                frame["scrip_code"] = scrip_codes[stock]
+                                warmup_rows.append(frame)
+                            else:
+                                warmup_failures.append(f"{stock} ({timeframe}): no candles returned in the last 7 calendar days")
+                        except Exception as exc:
+                            warmup_failures.append(f"{stock} ({timeframe}): {exc}")
+                        warmup_progress.progress(completed / len(warmup_jobs), text=f"Historical warm-up: {completed}/{len(warmup_jobs)} requests")
+                warmup_progress.empty()
+                warmup = pd.concat(warmup_rows, ignore_index=True) if warmup_rows else pd.DataFrame()
+                st.session_state["fivepaisa_historical_warmup"] = warmup
+                st.session_state["fivepaisa_historical_warmup_failures"] = warmup_failures
+                st.session_state["fivepaisa_historical_warmup_symbols"] = list(scrip_codes)
                 feed = FivePaisaLiveFeed(
                     st.session_state["fivepaisa_access_token"],
                     st.session_state["fivepaisa_client_code"],
@@ -764,7 +806,13 @@ with live_tab:
                 st.session_state["fivepaisa_live_ticks"] = []
                 st.session_state["fivepaisa_live_bars"] = {"5m": [], "15m": []}
                 st.session_state["fivepaisa_live_error"] = ""
-                st.success(f"Live feed starting for {len(scrip_codes)} selected NSE stocks.")
+                st.session_state["ai_live_last_scanned_5m"] = {}
+                st.session_state["ai_last_scan_results"] = []
+                st.success(
+                    f"Historical warm-up fetched {len(warmup):,} candles for "
+                    f"{warmup['symbol'].nunique() if not warmup.empty else 0} stocks; "
+                    f"live feed starting for {len(scrip_codes)} selected NSE stocks."
+                )
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not start 5paisa live feed: {exc}")
@@ -866,6 +914,42 @@ with live_tab:
                 st.metric("Feed status", live_runtime["status"])
                 st.caption("Subscribed: " + ", ".join(live_runtime["symbols"]))
                 st.caption("Automatic scan: evaluates each stock after every newly completed 5-minute candle; 15-minute context must also be complete.")
+                warmup = st.session_state.get("fivepaisa_historical_warmup", pd.DataFrame())
+                if not warmup.empty:
+                    st.markdown("#### Historical warm-up readiness")
+                    readiness = []
+                    for ticker in live_runtime["symbols"]:
+                        item = {"Stock": ticker}
+                        for interval in ("5m", "15m"):
+                            subset = warmup[(warmup["symbol"] == ticker) & (warmup["timeframe"] == interval)]
+                            item[f"{interval} fetched"] = len(subset)
+                            item[f"{interval} latest raw timestamp"] = (
+                                str(subset["provider_timestamp_raw"].dropna().iloc[-1])
+                                if not subset.empty and "provider_timestamp_raw" in subset else "—"
+                            )
+                        item["Warm-up status"] = (
+                            "Timestamp verification required"
+                            if min(item["5m fetched"], item["15m fetched"]) >= 21
+                            else "Insufficient historical candles"
+                        )
+                        readiness.append(item)
+                    st.dataframe(pd.DataFrame(readiness), use_container_width=True, hide_index=True)
+                    st.warning(
+                        "Historical candles are fetched and preserved, but remain quarantined from trade decisions "
+                        "until 5paisa timezone and candle-start/end semantics are independently verified. "
+                        "The live-only stream continues collecting completed candles."
+                    )
+                    st.download_button(
+                        "Download historical warm-up audit CSV",
+                        warmup.to_csv(index=False).encode("utf-8"),
+                        file_name="fivepaisa_live_warmup_audit.csv",
+                        mime="text/csv",
+                    )
+                warmup_failures = st.session_state.get("fivepaisa_historical_warmup_failures", [])
+                if warmup_failures:
+                    with st.expander(f"Historical warm-up warnings ({len(warmup_failures)})"):
+                        for warning in warmup_failures:
+                            st.write("• " + warning)
                 if st.session_state.get("fivepaisa_live_error"):
                     st.warning(st.session_state["fivepaisa_live_error"])
                 ticks = st.session_state.get("fivepaisa_live_ticks", [])
