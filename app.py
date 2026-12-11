@@ -999,11 +999,21 @@ with live_tab:
                                 str(subset["provider_timestamp_raw"].dropna().iloc[-1])
                                 if not subset.empty and "provider_timestamp_raw" in subset else "—"
                             )
-                        item["Warm-up status"] = (
-                            "Timestamp verification required"
-                            if min(item["5m fetched"], item["15m fetched"]) >= 21
-                            else "Insufficient historical candles"
-                        )
+                        combined = st.session_state.get("fivepaisa_live_bars", {})
+                        for interval in ("5m", "15m"):
+                            usable = [
+                                row for row in combined.get(interval, [])
+                                if str(row.get("symbol", "")).upper() == ticker
+                                and row.get("is_complete") is True
+                            ]
+                            item[f"{interval} usable completed"] = len(usable)
+                        if st.session_state.get("fivepaisa_timestamp_configured", False):
+                            item["Warm-up status"] = (
+                                "Ready" if min(item["5m usable completed"], item["15m usable completed"]) >= 21
+                                else "Validated history below 21 bars"
+                            )
+                        else:
+                            item["Warm-up status"] = "Timestamp verification required"
                         readiness.append(item)
                     st.dataframe(pd.DataFrame(readiness), use_container_width=True, hide_index=True)
                     if st.session_state.get("fivepaisa_timestamp_configured", False):
