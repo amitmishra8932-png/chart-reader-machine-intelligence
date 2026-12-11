@@ -139,6 +139,25 @@ def analyse_trade_setup(
     close = float(a["close"])
     atr = float(a["atr_14"])
 
+    # OHLCV-only liquidity proxy. This is not bid/ask spread or Level-2 depth.
+    # Compare the latest completed bar's traded value with the prior 20 bars.
+    prior_turnover = (
+        pd.to_numeric(five["close"].iloc[-21:-1], errors="coerce")
+        * pd.to_numeric(five["volume"].iloc[-21:-1], errors="coerce")
+    )
+    median_prior_turnover = float(prior_turnover.median())
+    current_turnover = float(a["close"]) * float(a["volume"])
+    if (
+        not np.isfinite([median_prior_turnover, current_turnover]).all()
+        or median_prior_turnover <= 0
+        or current_turnover < 0.25 * median_prior_turnover
+    ):
+        return _no_trade(
+            symbol,
+            "Liquidity proxy failed: latest completed 5m traded value is below 25% of the prior-20-bar median or unavailable.",
+        )
+    liquidity_ratio = current_turnover / median_prior_turnover
+
     fifteen_ema_rising = b["ema_20"] > fifteen["ema_20"].iloc[-4]
     five_ema_rising = a["ema_20"] > five["ema_20"].iloc[-4]
     if b["close"] > b["ema_20"] and fifteen_ema_rising:
@@ -180,12 +199,25 @@ def analyse_trade_setup(
             short_reasons.append(f"Bearish candle has elevated relative volume ({relative_volume:.2f}x)")
 
     if pd.notna(a["vwap"]):
-        if close > float(a["vwap"]):
+        if bool(a.get("vwap_followthrough_long", False)) or bool(a.get("vwap_retest_long", False)):
             long_score += 1
-            long_reasons.append("Price is above session VWAP")
+            long_reasons.append("VWAP bullish crossover/retest or follow-through confirmed")
+        elif bool(a.get("vwap_followthrough_short", False)) or bool(a.get("vwap_retest_short", False)):
+            short_score += 1
+            short_reasons.append("VWAP bearish crossover/retest or follow-through confirmed")
+        elif close > float(a["vwap"]):
+            long_score += 1
+            long_reasons.append("Price is above session VWAP (location only; no retest confirmation)")
         elif close < float(a["vwap"]):
             short_score += 1
-            short_reasons.append("Price is below session VWAP")
+            short_reasons.append("Price is below session VWAP (location only; no retest confirmation)")
+
+    if bool(a.get("amd_bullish_displacement", False)):
+        long_score += 2
+        long_reasons.append("ICT AMD bullish liquidity sweep/reclaim with displacement")
+    elif bool(a.get("amd_bearish_displacement", False)):
+        short_score += 2
+        short_reasons.append("ICT AMD bearish liquidity sweep/rejection with displacement")
 
     prior_high = float(five["high"].iloc[-21:-1].max())
     prior_low = float(five["low"].iloc[-21:-1].min())
@@ -247,12 +279,14 @@ def analyse_trade_setup(
         "risk_per_share": round(risk, 2),
         "reward_risk": round(reward_risk, 2),
         "score": int(score),
-        "max_score_without_ml": 10,
+        "max_score_without_ml": 12,
+        "liquidity_proxy_ratio": round(liquidity_ratio, 3),
+        "liquidity_proxy_definition": "latest 5m close*volume / median prior-20-bar close*volume; not spread/depth",
         "ml_long_probability": ml_long,
         "ml_short_probability": ml_short,
         "ml_used": ml_long is not None and ml_short is not None,
         "reasons": reasons,
-        "warnings": ["Signal is generated after candle close; entry requires next-bar confirmation.", "No slippage, liquidity or brokerage guarantee is implied."],
+        "warnings": ["Signal is generated after candle close; entry requires next-bar confirmation.", "Liquidity is an OHLCV traded-value proxy, not bid/ask spread or order-book depth; slippage and brokerage are not guaranteed."],
     }
 
 
