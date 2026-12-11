@@ -189,5 +189,53 @@ class DecisionEngineTests(unittest.TestCase):
         self.assertEqual(int(labelled.loc[2, "target"]), 1)
 
 
+
+    def test_liquidity_proxy_rejects_abnormally_thin_latest_bar(self):
+        five = make_bars(30, "5min")
+        fifteen = make_bars(30, "15min")
+        five["volume"] = 2000
+        five.loc[five.index[-1], "volume"] = 0
+        result = analyse_trade_setup(five, fifteen, symbol="THIN")
+        self.assertEqual(result["decision"], "NO TRADE")
+        self.assertIn("Liquidity proxy failed", result["reason"])
+
+    def test_amd_displacement_adds_directional_confluence(self):
+        from unittest.mock import patch
+
+        five = make_bars(30, "5min")
+        fifteen = make_bars(30, "15min")
+        fifteen["timestamp"] = pd.date_range(
+            end=five["timestamp"].iloc[-1].floor("15min"), periods=30, freq="15min"
+        )
+
+        def controlled_enrich(frame):
+            out = frame.copy()
+            n = len(out)
+            out["atr_14"] = 1.0
+            out["ema_20"] = np.linspace(100.0, 109.0, n)
+            out["rsi_14"] = 60.0
+            out["feature_relative_volume_20"] = 1.5
+            out["vwap"] = 100.0
+            out["vwap_retest_long"] = False
+            out["vwap_followthrough_long"] = False
+            out["vwap_retest_short"] = False
+            out["vwap_followthrough_short"] = False
+            out["amd_bullish_displacement"] = False
+            out["amd_bearish_displacement"] = False
+            out["structure_event"] = ""
+            out.loc[out.index[-1], "structure_event"] = "BOS_bullish"
+            out.loc[out.index[-21:-1], "high"] = 109.0
+            out.loc[out.index[-6:], "low"] = 109.0
+            out.loc[out.index[-1], ["open", "high", "low", "close"]] = [109.5, 111.0, 109.0, 110.0]
+            out.loc[out.index[-1], "amd_bullish_displacement"] = True
+            return out
+
+        with patch("engine.ai_decision._enrich", side_effect=controlled_enrich):
+            result = analyse_trade_setup(five, fifteen, symbol="AMD")
+        self.assertEqual(result["decision"], "LONG")
+        self.assertEqual(result["score"], 12)
+        self.assertIn("ICT AMD bullish", " ".join(result["reasons"]))
+
+
 if __name__ == "__main__":
     unittest.main()
