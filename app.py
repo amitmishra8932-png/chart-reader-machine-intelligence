@@ -1,4 +1,5 @@
 from datetime import datetime, date, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import queue
 from pathlib import Path
@@ -698,9 +699,9 @@ with live_tab:
     else:
         selected_live_symbols = st.multiselect(
             "NIFTY 50 live watchlist", options=NIFTY50_SYMBOLS,
-            default=["RELIANCE", "HDFCBANK", "INFY"],
+            default=NIFTY50_SYMBOLS,
             max_selections=50,
-            help="Choose up to 50 NSE cash equities. Start the feed manually; no subscriptions are made automatically."
+            help="All NIFTY 50 constituents are selected by default. Remove symbols if you want a smaller live subscription."
         )
         runtime = st.session_state.get("fivepaisa_live_runtime")
         running = bool(runtime and runtime.get("feed"))
@@ -748,6 +749,47 @@ with live_tab:
                                 "data": completed_bar,
                             })
 
+                # Warm up each selected NIFTY 50 symbol from the most recent
+                # available provider history before collecting new live candles.
+                # A 7-calendar-day window covers weekends and most exchange holidays.
+                warmup_start = date.today() - timedelta(days=7)
+                warmup_end = date.today()
+                warmup_jobs = [
+                    (stock, timeframe, scrip_codes[stock])
+                    for stock in scrip_codes
+                    for timeframe in ("5m", "15m")
+                ]
+                warmup_rows, warmup_failures = [], []
+                warmup_progress = st.progress(0, text="Fetching recent 5paisa history for NIFTY 50 warm-up...")
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = {
+                        pool.submit(
+                            fetch_historical_candles,
+                            st.session_state["fivepaisa_access_token"],
+                            code, timeframe, warmup_start, warmup_end,
+                            client_code=st.session_state["fivepaisa_client_code"],
+                        ): (stock, timeframe)
+                        for stock, timeframe, code in warmup_jobs
+                    }
+                    for completed, future in enumerate(as_completed(futures), start=1):
+                        stock, timeframe = futures[future]
+                        try:
+                            frame = future.result()
+                            if not frame.empty:
+                                frame["symbol"] = stock
+                                frame["timeframe"] = timeframe
+                                frame["scrip_code"] = scrip_codes[stock]
+                                warmup_rows.append(frame)
+                            else:
+                                warmup_failures.append(f"{stock} ({timeframe}): no candles returned in the last 7 calendar days")
+                        except Exception as exc:
+                            warmup_failures.append(f"{stock} ({timeframe}): {exc}")
+                        warmup_progress.progress(completed / len(warmup_jobs), text=f"Historical warm-up: {completed}/{len(warmup_jobs)} requests")
+                warmup_progress.empty()
+                warmup = pd.concat(warmup_rows, ignore_index=True) if warmup_rows else pd.DataFrame()
+                st.session_state["fivepaisa_historical_warmup"] = warmup
+                st.session_state["fivepaisa_historical_warmup_failures"] = warmup_failures
+                st.session_state["fivepaisa_historical_warmup_symbols"] = list(scrip_codes)
                 feed = FivePaisaLiveFeed(
                     st.session_state["fivepaisa_access_token"],
                     st.session_state["fivepaisa_client_code"],
@@ -764,7 +806,13 @@ with live_tab:
                 st.session_state["fivepaisa_live_ticks"] = []
                 st.session_state["fivepaisa_live_bars"] = {"5m": [], "15m": []}
                 st.session_state["fivepaisa_live_error"] = ""
-                st.success(f"Live feed starting for {len(scrip_codes)} selected NSE stocks.")
+                st.session_state["ai_live_last_scanned_5m"] = {}
+                st.session_state["ai_last_scan_results"] = []
+                st.success(
+                    f"Historical warm-up fetched {len(warmup):,} candles for "
+                    f"{warmup['symbol'].nunique() if not warmup.empty else 0} stocks; "
+                    f"live feed starting for {len(scrip_codes)} selected NSE stocks."
+                )
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not start 5paisa live feed: {exc}")
@@ -783,6 +831,7 @@ with live_tab:
                     st.info("Live feed is stopped.")
                     return
                 event_queue = live_runtime["queue"]
+                newly_completed_5m = set()
                 while True:
                     try:
                         event = event_queue.get_nowait()
@@ -801,6 +850,8 @@ with live_tab:
                         bars = st.session_state["fivepaisa_live_bars"][timeframe]
                         bar = event["data"]
                         bars.append(bar)
+                        if timeframe == "5m":
+                            newly_completed_5m.add(str(bar.get("symbol", "")).upper())
                         # Keep a rolling history per symbol, not one shared
                         # 300-event buffer for the entire watchlist.
                         symbol_indices = [
@@ -813,8 +864,92 @@ with live_tab:
                         live_runtime["status"] = event["message"]
                     elif event["kind"] == "error":
                         st.session_state["fivepaisa_live_error"] = event["message"]
+                # Automatically evaluate each stock once when a new completed 5m bar arrives.
+                if newly_completed_5m:
+                    all_live_bars = st.session_state.get("fivepaisa_live_bars", {})
+                    five_frame = pd.DataFrame(all_live_bars.get("5m", []))
+                    fifteen_frame = pd.DataFrame(all_live_bars.get("15m", []))
+                    last_scanned = st.session_state.setdefault("ai_live_last_scanned_5m", {})
+                    auto_results = {
+                        str(item.get("symbol", "")).upper(): item
+                        for item in st.session_state.get("ai_last_scan_results", [])
+                    }
+                    model = st.session_state.get("ai_ml_model")
+                    report = st.session_state.get("ai_ml_report") or {}
+                    feature_columns = st.session_state.get("ai_ml_features", [])
+                    for ticker in sorted(newly_completed_5m):
+                        ticker_5m = five_frame[five_frame["symbol"].astype(str).str.upper() == ticker].sort_values("timestamp").tail(300)
+                        if ticker_5m.empty:
+                            continue
+                        latest_bar_time = pd.Timestamp(ticker_5m.iloc[-1]["timestamp"]).isoformat()
+                        if last_scanned.get(ticker) == latest_bar_time:
+                            continue
+                        last_scanned[ticker] = latest_bar_time
+                        ticker_15m = (
+                            fifteen_frame[fifteen_frame["symbol"].astype(str).str.upper() == ticker]
+                            .sort_values("timestamp").tail(300)
+                        ) if not fifteen_frame.empty else pd.DataFrame()
+                        if len(ticker_5m) < 21 or len(ticker_15m) < 21:
+                            auto_results[ticker] = {
+                                "symbol": ticker, "decision": "NO TRADE",
+                                "status": "WAITING_FOR_HISTORY",
+                                "reason": f"Need 21 completed bars on each timeframe; currently {len(ticker_5m)} 5m and {len(ticker_15m)} 15m.",
+                            }
+                            continue
+                        try:
+                            auto_results[ticker] = analyse_trade_setup(
+                                ticker_5m, ticker_15m, symbol=ticker,
+                                ml_model=model, ml_feature_columns=feature_columns,
+                                ml_approved=bool(report.get("approved", False)),
+                            )
+                        except Exception as exc:
+                            auto_results[ticker] = {
+                                "symbol": ticker, "decision": "NO TRADE",
+                                "status": "DATA_ERROR", "reason": str(exc),
+                            }
+                    st.session_state["ai_last_scan_results"] = list(auto_results.values())
+                    st.session_state["ai_last_scan_time"] = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d %H:%M:%S IST")
+                    st.session_state["ai_live_auto_scan_count"] = int(st.session_state.get("ai_live_auto_scan_count", 0)) + len(newly_completed_5m)
+
                 st.metric("Feed status", live_runtime["status"])
                 st.caption("Subscribed: " + ", ".join(live_runtime["symbols"]))
+                st.caption("Automatic scan: evaluates each stock after every newly completed 5-minute candle; 15-minute context must also be complete.")
+                warmup = st.session_state.get("fivepaisa_historical_warmup", pd.DataFrame())
+                if not warmup.empty:
+                    st.markdown("#### Historical warm-up readiness")
+                    readiness = []
+                    for ticker in live_runtime["symbols"]:
+                        item = {"Stock": ticker}
+                        for interval in ("5m", "15m"):
+                            subset = warmup[(warmup["symbol"] == ticker) & (warmup["timeframe"] == interval)]
+                            item[f"{interval} fetched"] = len(subset)
+                            item[f"{interval} latest raw timestamp"] = (
+                                str(subset["provider_timestamp_raw"].dropna().iloc[-1])
+                                if not subset.empty and "provider_timestamp_raw" in subset else "—"
+                            )
+                        item["Warm-up status"] = (
+                            "Timestamp verification required"
+                            if min(item["5m fetched"], item["15m fetched"]) >= 21
+                            else "Insufficient historical candles"
+                        )
+                        readiness.append(item)
+                    st.dataframe(pd.DataFrame(readiness), use_container_width=True, hide_index=True)
+                    st.warning(
+                        "Historical candles are fetched and preserved, but remain quarantined from trade decisions "
+                        "until 5paisa timezone and candle-start/end semantics are independently verified. "
+                        "The live-only stream continues collecting completed candles."
+                    )
+                    st.download_button(
+                        "Download historical warm-up audit CSV",
+                        warmup.to_csv(index=False).encode("utf-8"),
+                        file_name="fivepaisa_live_warmup_audit.csv",
+                        mime="text/csv",
+                    )
+                warmup_failures = st.session_state.get("fivepaisa_historical_warmup_failures", [])
+                if warmup_failures:
+                    with st.expander(f"Historical warm-up warnings ({len(warmup_failures)})"):
+                        for warning in warmup_failures:
+                            st.write("• " + warning)
                 if st.session_state.get("fivepaisa_live_error"):
                     st.warning(st.session_state["fivepaisa_live_error"])
                 ticks = st.session_state.get("fivepaisa_live_ticks", [])
@@ -838,6 +973,22 @@ with live_tab:
                 else:
                     st.caption("Completed candles will appear after the next interval begins. In-progress candles are not displayed as completed bars.")
             render_live_feed_panel()
+            live_scan_results = st.session_state.get("ai_last_scan_results", [])
+            if live_scan_results:
+                st.markdown("#### Automatic live trade suggestions")
+                st.caption("Research candidates only. A setup is considered only after completed 5m candles and a completed 15m context candle.")
+                live_qualified = rank_trade_setups(live_scan_results, limit=3)
+                if live_qualified:
+                    st.dataframe(pd.DataFrame([{
+                        "Stock": item["symbol"], "Decision": item["decision"],
+                        "Reference close": item.get("entry_reference"),
+                        "Stop-loss": item.get("stop_loss"), "Target": item.get("target"),
+                        "R:R": item.get("reward_risk"), "Score": item.get("score"),
+                    } for item in live_qualified]), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No stock currently qualifies. The scanner is abstaining or waiting for sufficient candle history.")
+                with st.expander("All live stock decisions"):
+                    st.dataframe(pd.DataFrame(live_scan_results), use_container_width=True, hide_index=True)
         else:
             st.caption("The live feed is stopped. Select a watchlist and start it when ready.")
 
