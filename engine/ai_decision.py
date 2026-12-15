@@ -36,6 +36,18 @@ FEATURES = (
     "vwap_followthrough_long", "vwap_followthrough_short",
     "amd_range_width_pct", "amd_sweep_low_reclaim", "amd_sweep_high_reject",
     "amd_bullish_displacement", "amd_bearish_displacement",
+    "pattern_hammer", "pattern_hanging_man", "pattern_inverted_hammer",
+    "pattern_shooting_star", "pattern_bullish_engulfing",
+    "pattern_bearish_engulfing", "pattern_morning_star", "pattern_evening_star",
+    "pattern_piercing_line", "pattern_dark_cloud_cover",
+    "pattern_tweezer_bottom", "pattern_tweezer_top",
+    "pattern_bullish_marubozu", "pattern_bearish_marubozu",
+    "pattern_three_white_soldiers", "pattern_three_black_crows",
+    "vwap_cross_up", "vwap_cross_down",
+    "vwap_retest_long", "vwap_retest_short",
+    "vwap_followthrough_long", "vwap_followthrough_short",
+    "amd_range_high", "amd_range_low",
+    "amd_liquidity_high", "amd_liquidity_low",
 )
 
 
