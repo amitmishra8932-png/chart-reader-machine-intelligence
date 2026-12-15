@@ -12,7 +12,7 @@ from engine.patterns import detect_patterns
 def sample_frame():
     dates = []
     for day in ("2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"):
-        dates.extend(pd.date_range(f"{day} 09:15", periods=8, freq="5min"))
+        dates.extend(pd.date_range(f"{day} 09:15", periods=8, freq="5min", tz="Asia/Kolkata"))
     n = len(dates)
     close = np.linspace(100.0, 120.0, n)
     return pd.DataFrame({
@@ -103,6 +103,27 @@ class MlDatasetPreparationTests(unittest.TestCase):
         }
         self.assertTrue(expected_pattern_features.issubset(result.columns))
         self.assertEqual(report["pattern_feature_count"], 23)
+        expected_strategy_features = {
+            "feature_vwap_cross_up", "feature_vwap_cross_down",
+            "feature_vwap_retest_long", "feature_vwap_retest_short",
+            "feature_vwap_followthrough_long", "feature_vwap_followthrough_short",
+            "feature_amd_sweep_low_reclaim", "feature_amd_sweep_high_reject",
+            "feature_amd_bullish_displacement", "feature_amd_bearish_displacement",
+            "feature_vwap_distance_pct", "feature_amd_range_width_pct",
+            "feature_amd_distance_to_range_high_pct",
+            "feature_amd_distance_to_range_low_pct",
+            "feature_liquidity_turnover_ratio_20",
+        }
+        self.assertTrue(expected_strategy_features.issubset(result.columns))
+        self.assertEqual(report["strategy_feature_count"], len(expected_strategy_features))
+        self.assertTrue(
+            set(np.unique(result[list(expected_strategy_features - {
+                "feature_vwap_distance_pct", "feature_amd_range_width_pct",
+                "feature_amd_distance_to_range_high_pct",
+                "feature_amd_distance_to_range_low_pct",
+                "feature_liquidity_turnover_ratio_20",
+            })].to_numpy())).issubset({0, 1})
+        )
         self.assertTrue(
             set(np.unique(result[list(expected_pattern_features)].to_numpy())).issubset({0, 1})
         )
@@ -130,6 +151,13 @@ class MlDatasetPreparationTests(unittest.TestCase):
             build_ml_dataset(frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3})
         frame = sample_frame().drop(columns=["volume"])
         with self.assertRaisesRegex(ValueError, "volume"):
+            build_ml_dataset(frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3})
+
+
+    def test_ml_builder_rejects_naive_timestamps_for_vwap_amd(self):
+        frame = sample_frame()
+        frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
+        with self.assertRaisesRegex(ValueError, "timezone-aware"):
             build_ml_dataset(frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3})
 
     def test_ml_builder_rejects_invalid_candle_geometry(self):
