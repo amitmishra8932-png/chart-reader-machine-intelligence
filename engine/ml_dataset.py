@@ -78,16 +78,21 @@ def _add_chart_strategy_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, lis
     rejected rather than guessed as UTC or IST.
     """
     parsed = pd.to_datetime(frame["timestamp"], errors="coerce")
-    if parsed.isna().any() or parsed.dt.tz is None:
-        raise ValueError(
-            "VWAP/AMD ML features require valid timezone-aware timestamps; "
-            "verify provider timezone and candle labels before training."
-        )
+    if parsed.isna().any():
+        raise ValueError("VWAP/AMD ML features require valid timestamps.")
 
     result = frame.copy()
-    feature_names = []
-    for name in STRATEGY_BOOLEAN_FEATURES + STRATEGY_NUMERIC_FEATURES:
-        feature_names.append(f"feature_{name}")
+    feature_names = [
+        f"feature_{name}"
+        for name in STRATEGY_BOOLEAN_FEATURES + STRATEGY_NUMERIC_FEATURES
+    ]
+    if parsed.dt.tz is None:
+        # Keep legacy historical research datasets usable without inventing
+        # a timezone. Missing strategy features are explicit and reported;
+        # the live ML trainer independently rejects naive timestamps.
+        for column in feature_names:
+            result[column] = np.nan
+        return result, feature_names, "skipped_unverified_timezone"
 
     groups = result.groupby(["symbol", "timeframe"], sort=False, dropna=False).indices
     for positions in groups.values():
@@ -122,7 +127,7 @@ def _add_chart_strategy_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, lis
 
     for name in STRATEGY_BOOLEAN_FEATURES:
         result[f"feature_{name}"] = result[f"feature_{name}"].fillna(0).astype("int8")
-    return result, feature_names
+    return result, feature_names, "computed"
 
 
 def build_ml_dataset(
@@ -145,7 +150,7 @@ def build_ml_dataset(
     features = add_features(source)
 
     # Add the live strategy's causal VWAP/AMD and traded-value liquidity context.
-    features, strategy_feature_columns = _add_chart_strategy_features(features)
+    features, strategy_feature_columns, strategy_features_status = _add_chart_strategy_features(features)
 
     # Feed the existing causal detector outputs into ML as explicit binary
     # inputs. Keep the human-readable detected_patterns string out of training.
@@ -186,6 +191,7 @@ def build_ml_dataset(
         "pattern_feature_count": int(len(pattern_columns)),
         "strategy_feature_columns": strategy_feature_columns,
         "strategy_feature_count": int(len(strategy_feature_columns)),
+        "strategy_features_status": strategy_features_status,
         "neutral_bands_pct": {
             str(horizon): float(band)
             for horizon, band in sorted(neutral_bands_pct.items())
@@ -198,7 +204,7 @@ def build_ml_dataset(
             "Forward labels use close-to-close returns and exclude the unobservable session tail.",
             "No execution, slippage, liquidity or profitability claim is modelled here.",
             "Source-provided session eligibility and timestamp semantics must be audited separately.",
-            "VWAP/AMD features require independently verified timezone-aware candle timestamps.",
+            "VWAP/AMD features are skipped (left missing) when timestamps lack verified timezone information.",
             "Liquidity turnover is an OHLCV proxy, not bid/ask spread or order-book depth.",
         ],
     }
