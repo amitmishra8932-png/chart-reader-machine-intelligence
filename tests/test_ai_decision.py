@@ -76,6 +76,8 @@ class DecisionEngineTests(unittest.TestCase):
             out["feature_relative_volume_20"] = 1.5
             out["vwap"] = 100.0
             out["structure_event"] = ""
+            out["pattern_bullish_engulfing"] = False
+            out.loc[out.index[-1], "pattern_bullish_engulfing"] = True
             out.loc[out.index[-1], "structure_event"] = "BOS_bullish"
             out.loc[out.index[-21:-1], "high"] = 109.0
             out.loc[out.index[-6:], "low"] = 109.0
@@ -87,8 +89,9 @@ class DecisionEngineTests(unittest.TestCase):
             result = analyse_trade_setup(five, fifteen, symbol="BULL")
 
         self.assertEqual(result["decision"], "LONG")
-        self.assertEqual(result["score"], 10)
-        self.assertEqual(result["max_score_without_ml"], 12)
+        self.assertEqual(result["score"], 11)
+        self.assertEqual(result["max_score_without_ml"], 13)
+        self.assertIn("Bullish completed-candle pattern", " ".join(result["reasons"]))
         self.assertGreaterEqual(result["reward_risk"], 1.8)
 
 
