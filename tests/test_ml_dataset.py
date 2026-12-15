@@ -154,11 +154,15 @@ class MlDatasetPreparationTests(unittest.TestCase):
             build_ml_dataset(frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3})
 
 
-    def test_ml_builder_rejects_naive_timestamps_for_vwap_amd(self):
+    def test_ml_builder_quarantines_vwap_amd_for_naive_timestamps(self):
         frame = sample_frame()
         frame["timestamp"] = frame["timestamp"].dt.tz_localize(None)
-        with self.assertRaisesRegex(ValueError, "timezone-aware"):
-            build_ml_dataset(frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3})
+        result, report = build_ml_dataset(
+            frame, neutral_bands_pct={3: 0.1, 6: 0.2, 12: 0.3}
+        )
+        self.assertEqual(report["strategy_features_status"], "skipped_unverified_timezone")
+        self.assertTrue(result["feature_vwap_distance_pct"].isna().all())
+        self.assertTrue(result["feature_amd_bullish_displacement"].isna().all())
 
     def test_ml_builder_rejects_invalid_candle_geometry(self):
         frame = sample_frame()
