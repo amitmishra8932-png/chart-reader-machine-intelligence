@@ -10,6 +10,7 @@ from engine.feature_validation import chronological_date_split
 from engine.features import add_features
 from engine.ml_targets import add_directional_targets
 from engine.patterns import detect_patterns
+from engine.vwap_amd_intelligence import add_vwap_amd_features
 
 
 def _validate_ml_input(frame: pd.DataFrame) -> None:
@@ -52,6 +53,78 @@ def _validate_ml_input(frame: pd.DataFrame) -> None:
         raise ValueError("Duplicate symbol/timeframe/timestamp rows must be resolved first.")
 
 
+
+STRATEGY_BOOLEAN_FEATURES = (
+    "vwap_cross_up", "vwap_cross_down",
+    "vwap_retest_long", "vwap_retest_short",
+    "vwap_followthrough_long", "vwap_followthrough_short",
+    "amd_sweep_low_reclaim", "amd_sweep_high_reject",
+    "amd_bullish_displacement", "amd_bearish_displacement",
+)
+
+STRATEGY_NUMERIC_FEATURES = (
+    "vwap_distance_pct", "amd_range_width_pct",
+    "amd_distance_to_range_high_pct", "amd_distance_to_range_low_pct",
+    "liquidity_turnover_ratio_20",
+)
+
+
+def _add_chart_strategy_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Add the same causal VWAP/AMD context used by the live decision engine.
+
+    Strategy state is calculated independently per symbol/timeframe in
+    chronological order. VWAP/AMD logic resets at each India trading date.
+    Explicit timezone-aware timestamps are mandatory; naive provider times are
+    rejected rather than guessed as UTC or IST.
+    """
+    parsed = pd.to_datetime(frame["timestamp"], errors="coerce")
+    if parsed.isna().any() or parsed.dt.tz is None:
+        raise ValueError(
+            "VWAP/AMD ML features require valid timezone-aware timestamps; "
+            "verify provider timezone and candle labels before training."
+        )
+
+    result = frame.copy()
+    feature_names = []
+    for name in STRATEGY_BOOLEAN_FEATURES + STRATEGY_NUMERIC_FEATURES:
+        feature_names.append(f"feature_{name}")
+
+    groups = result.groupby(["symbol", "timeframe"], sort=False, dropna=False).indices
+    for positions in groups.values():
+        positions = np.asarray(positions, dtype=int)
+        ordered = positions[np.argsort(parsed.iloc[positions].astype("int64").to_numpy(), kind="stable")]
+        part = result.iloc[ordered].copy()
+        enriched = add_vwap_amd_features(part)
+
+        close = pd.to_numeric(enriched["close"], errors="coerce")
+        vwap = pd.to_numeric(enriched["vwap"], errors="coerce")
+        enriched["feature_vwap_distance_pct"] = close / vwap.replace(0, np.nan) - 1.0
+        range_high = pd.to_numeric(enriched["amd_range_high"], errors="coerce")
+        range_low = pd.to_numeric(enriched["amd_range_low"], errors="coerce")
+        enriched["feature_amd_distance_to_range_high_pct"] = close / range_high.replace(0, np.nan) - 1.0
+        enriched["feature_amd_distance_to_range_low_pct"] = close / range_low.replace(0, np.nan) - 1.0
+
+        traded_value = close * pd.to_numeric(enriched["volume"], errors="coerce")
+        local_day = pd.to_datetime(enriched["timestamp"], utc=True).dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d")
+        prior_median = traded_value.groupby(local_day, sort=False).transform(
+            lambda values: values.shift(1).rolling(20, min_periods=5).median()
+        )
+        enriched["feature_liquidity_turnover_ratio_20"] = traded_value / prior_median.replace(0, np.nan)
+
+        for name in STRATEGY_BOOLEAN_FEATURES:
+            enriched[f"feature_{name}"] = enriched[name].fillna(False).astype("int8")
+        for name in STRATEGY_NUMERIC_FEATURES:
+            column = f"feature_{name}"
+            if column not in enriched:
+                source_name = name
+                enriched[column] = pd.to_numeric(enriched[source_name], errors="coerce")
+        result.loc[result.index[ordered], feature_names] = enriched[feature_names].to_numpy()
+
+    for name in STRATEGY_BOOLEAN_FEATURES:
+        result[f"feature_{name}"] = result[f"feature_{name}"].fillna(0).astype("int8")
+    return result, feature_names
+
+
 def build_ml_dataset(
     frame: pd.DataFrame,
     *,
@@ -70,6 +143,9 @@ def build_ml_dataset(
     # positionally even if the uploaded CSV contains duplicate index labels.
     source = frame.reset_index(drop=True).copy()
     features = add_features(source)
+
+    # Add the live strategy's causal VWAP/AMD and traded-value liquidity context.
+    features, strategy_feature_columns = _add_chart_strategy_features(features)
 
     # Feed the existing causal detector outputs into ML as explicit binary
     # inputs. Keep the human-readable detected_patterns string out of training.
@@ -108,6 +184,8 @@ def build_ml_dataset(
             f"feature_{column}" for column in pattern_columns
         ],
         "pattern_feature_count": int(len(pattern_columns)),
+        "strategy_feature_columns": strategy_feature_columns,
+        "strategy_feature_count": int(len(strategy_feature_columns)),
         "neutral_bands_pct": {
             str(horizon): float(band)
             for horizon, band in sorted(neutral_bands_pct.items())
@@ -120,6 +198,8 @@ def build_ml_dataset(
             "Forward labels use close-to-close returns and exclude the unobservable session tail.",
             "No execution, slippage, liquidity or profitability claim is modelled here.",
             "Source-provided session eligibility and timestamp semantics must be audited separately.",
+            "VWAP/AMD features require independently verified timezone-aware candle timestamps.",
+            "Liquidity turnover is an OHLCV proxy, not bid/ask spread or order-book depth.",
         ],
     }
 
