@@ -16,6 +16,7 @@ import pandas as pd
 from engine.features import add_features
 from engine.indicators import add_indicators
 from engine.market_structure import add_market_structure
+from engine.patterns import detect_patterns
 from engine.vwap_amd_intelligence import add_candle_pattern_features, add_vwap_amd_features
 
 
@@ -75,6 +76,7 @@ def _enrich(frame: pd.DataFrame) -> pd.DataFrame:
     result = add_features(result)
     result = add_vwap_amd_features(result)
     result = add_candle_pattern_features(result)
+    result = detect_patterns(result)
     return result
 
 
@@ -212,6 +214,29 @@ def analyse_trade_setup(
             short_score += 1
             short_reasons.append("Price is below session VWAP (location only; no retest confirmation)")
 
+    # Candle-shape/sequence confirmation: award at most one point so several
+    # overlapping names for the same candle cannot inflate the setup score.
+    bullish_patterns = (
+        "pattern_hammer", "pattern_bullish_engulfing",
+        "pattern_morning_star", "pattern_bullish_marubozu",
+        "pattern_three_white_soldiers", "pattern_piercing_line",
+        "pattern_tweezer_bottom",
+    )
+    bearish_patterns = (
+        "pattern_shooting_star", "pattern_bearish_engulfing",
+        "pattern_evening_star", "pattern_bearish_marubozu",
+        "pattern_three_black_crows", "pattern_dark_cloud_cover",
+        "pattern_tweezer_top",
+    )
+    bullish_hits = [name.removeprefix("pattern_") for name in bullish_patterns if bool(a.get(name, False))]
+    bearish_hits = [name.removeprefix("pattern_") for name in bearish_patterns if bool(a.get(name, False))]
+    if bullish_hits and not bearish_hits:
+        long_score += 1
+        long_reasons.append("Bullish completed-candle pattern confirmation: " + ", ".join(bullish_hits))
+    elif bearish_hits and not bullish_hits:
+        short_score += 1
+        short_reasons.append("Bearish completed-candle pattern confirmation: " + ", ".join(bearish_hits))
+
     if bool(a.get("amd_bullish_displacement", False)):
         long_score += 2
         long_reasons.append("ICT AMD bullish liquidity sweep/reclaim with displacement")
@@ -279,7 +304,7 @@ def analyse_trade_setup(
         "risk_per_share": round(risk, 2),
         "reward_risk": round(reward_risk, 2),
         "score": int(score),
-        "max_score_without_ml": 12,
+        "max_score_without_ml": 13,
         "liquidity_proxy_ratio": round(liquidity_ratio, 3),
         "liquidity_proxy_definition": "latest 5m close*volume / median prior-20-bar close*volume; not spread/depth",
         "ml_long_probability": ml_long,
